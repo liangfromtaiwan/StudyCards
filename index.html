@@ -184,6 +184,30 @@
     .mode-btn:hover { border-color: var(--primary); }
   }
   .mode-btn .icon { font-size: 24px; }
+  .mode-btn.wide { grid-column: 1 / -1; flex-direction: row; align-items: center; gap: 14px; }
+  .mode-btn.wide > div:last-child { display: flex; flex-direction: column; gap: 4px; }
+  /* Listen mode */
+  .ls-card {
+    background: var(--card); border-radius: 20px; box-shadow: 0 4px 16px rgba(40,46,62,.12);
+    padding: 28px 24px; min-height: 280px; margin-bottom: 16px; cursor: pointer;
+    display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 14px;
+    text-align: center; word-break: break-word;
+  }
+  .ls-phase { font-size: 13px; font-weight: 700; color: var(--primary); letter-spacing: .5px; min-height: 18px; }
+  .ls-term { font-size: 30px; font-weight: 700; }
+  .ls-timer { width: 60%; height: 4px; background: var(--border); border-radius: 2px; overflow: hidden; }
+  .ls-timer > div { height: 100%; background: var(--primary); transform-origin: left; animation: ls-count linear forwards; }
+  @keyframes ls-count { from { transform: scaleX(1); } to { transform: scaleX(0); } }
+  .ls-answer { display: flex; flex-direction: column; gap: 8px; }
+  .ls-answer.ls-hide { visibility: hidden; }
+  .ls-def { font-size: 20px; font-weight: 600; }
+  .ls-ex { font-size: 15px; font-style: italic; color: var(--muted); }
+  .ls-hint { font-size: 12px; color: var(--muted); }
+  .ls-pauses { display: flex; align-items: center; justify-content: center; gap: 8px; font-size: 13px; font-weight: 700; color: var(--muted); }
+  .ls-pauses .chip { margin: 0; }
+  .ls-mark { display: flex; gap: 10px; margin-bottom: 14px; }
+  .ls-mark .btn { flex: 1; }
+  .nav-btn.ls-play { width: 68px; height: 68px; background: var(--primary); border-color: var(--primary); color: #fff; font-size: 24px; }
   .mode-btn .label { font-weight: 700; font-size: 15px; }
   .mode-btn .desc { font-size: 12px; color: var(--muted); }
   .term-row {
@@ -1062,13 +1086,13 @@ function go(view, extra = {}) {
 /* ----- URL routing: every page gets its own #/ address, so the browser / phone back
    button and refresh stay inside StudyCards instead of leaving the site.
    Hash routes work on GitHub Pages without a 404 fallback. ----- */
-const ROUTED = ['home', 'set', 'folder', 'flashcards', 'quiz', 'quizResult', 'edit', 'challenges', 'challengeLobby', 'search', 'account'];
+const ROUTED = ['home', 'set', 'folder', 'flashcards', 'listen', 'quiz', 'quizResult', 'edit', 'challenges', 'challengeLobby', 'search', 'account'];
 let navStack = [], navIdx = -1; // mirror of this tab's history entries, to tell "back" from "new page"
 function routeOf(st) {
   const e = encodeURIComponent, base = location.pathname + location.search;
   switch (st.view) {
     case 'set': return base + '#/set/' + e(st.setId);
-    case 'flashcards': case 'quiz': case 'quizResult':
+    case 'flashcards': case 'listen': case 'quiz': case 'quizResult':
       if (st.setId) return base + '#/set/' + e(st.setId) + '/' + st.view.toLowerCase();
       return base + (lobby ? '#/challenge/' + e(lobby.code) + '/' + st.view.toLowerCase() : '#/challenges');
     case 'edit': return base + (ed && ed.id ? '#/set/' + e(ed.id) + '/edit' : '#/new');
@@ -1170,7 +1194,7 @@ function stopSpeaking() {
   if ('speechSynthesis' in window) speechSynthesis.cancel();
   document.querySelectorAll('.speak-btn.speaking').forEach(b => b.classList.remove('speaking'));
 }
-function speak(text, btn, lang) {
+function speak(text, btn, lang, onEnd) { // onEnd: called once playback finishes (Listen mode chains on it)
   stopSpeaking();
   const isZh = /[㐀-䶿一-鿿豈-﫿]/.test(text);
   if (!lang) {
@@ -1180,7 +1204,7 @@ function speak(text, btn, lang) {
     else lang = 'en-US';
   }
   if (btn) btn.classList.add('speaking');
-  const done = () => { if (btn) btn.classList.remove('speaking'); };
+  const done = () => { if (btn) btn.classList.remove('speaking'); if (onEnd) onEnd(); };
   // Single English words: play real human recordings (Google Dictionary / Oxford) when available.
   // Try the US recording first, then the UK one, before falling back to device TTS.
   const word = text.trim().toLowerCase();
@@ -1310,7 +1334,8 @@ function autoTranslate(termInput, i) {
 /* =====================  Views  ===================== */
 function render() {
   const v = state.view;
-  document.body.classList.toggle('fc-view', v === 'flashcards' && fc && !fc.done);
+  if (v !== 'listen') lsHalt(); // leaving Listen mode stops the audio
+  document.body.classList.toggle('fc-view', (v === 'flashcards' && fc && !fc.done) || (v === 'listen' && ls && !ls.done));
   document.body.classList.toggle('quiz-view', v === 'quiz');
   if (v === 'login') renderLogin();
   else if (v === 'home') renderHome();
@@ -1321,6 +1346,7 @@ function render() {
   else if (v === 'folder') renderFolder();
   else if (v === 'set') renderSet();
   else if (v === 'flashcards') renderFlashcards();
+  else if (v === 'listen') renderListen();
   else if (v === 'quiz') renderQuiz();
   else if (v === 'quizResult') renderQuizResult();
   else if (v === 'edit') renderEditor();
@@ -2353,6 +2379,7 @@ function renderSet() {
         <div class="mode-btn" onclick="${canQuiz ? `startQuiz('${RECENT_ID}')` : `toast('Add at least 2 new words first')`}">
           <div class="icon">✍️</div><div class="label">Quiz</div><div class="desc">Multiple choice test</div>
         </div>
+        ${listenModeBtn(RECENT_ID)}
       </div>
       <div class="section-title">Newest first</div>
       ${s.cards.length ? s.cards.map((c, i) => `
@@ -2402,6 +2429,7 @@ function renderSet() {
       <div class="mode-btn" onclick="${canQuiz ? `startQuiz('${s.id}')` : `toast('Add at least 2 cards to take a quiz')`}">
         <div class="icon">✍️</div><div class="label">Quiz</div><div class="desc">Multiple choice test</div>
       </div>
+      ${listenModeBtn(s.id)}
     </div>
     <div style="display:flex; gap:10px; margin-bottom:24px; flex-wrap:wrap;">
       ${FIREBASE_ENABLED ? `<button class="btn secondary small" onclick="shareSet('${s.id}')">${s.shared ? '👥 ' + fmtCode(s.shared) : '🔗 Share'}</button>` : ''}
@@ -2878,6 +2906,167 @@ function moveFc(d) {
   renderFlashcards();
 }
 function shuffleFc() { fc.order = shuffle(fc.order); fc.i = 0; fc.flipped = false; renderFlashcards(); toast('Shuffled!'); }
+
+/* ----- Listen: hands-free, podcast-style review -----
+   Per card: term ×2 → silent "think" gap (active recall) → meaning → example.
+   MVP: uses the same speak() as the 🔊 buttons, so the screen must stay on
+   (a wake lock keeps it awake; browsers stop speechSynthesis when locked). */
+let ls = null, lsLock = null;
+const LS_PAUSE_KEY = 'studycards.listen.pause', LS_PAUSES = [2, 3, 5];
+function listenModeBtn(setId) {
+  return `<div class="mode-btn wide" onclick="startListen('${setId}')">
+    <div class="icon">🎧</div><div><div class="label">Listen</div><div class="desc">Hands-free review, like a podcast</div></div>
+  </div>`;
+}
+function lsPause() {
+  try { const v = +localStorage.getItem(LS_PAUSE_KEY); return LS_PAUSES.includes(v) ? v : 3; } catch (e) { return 3; }
+}
+function setLsPause(v) { try { localStorage.setItem(LS_PAUSE_KEY, v); } catch (e) {} renderListen(); }
+function startListen(setId) {
+  const s = getSet(setId);
+  if (!s || !s.cards.length) { toast('This set has no cards yet'); return; }
+  lsHalt();
+  // most-missed cards tend to come first; card objects are the originals, so marks persist
+  ls = { setId, order: weightedSample(s.cards, s.cards.length), i: 0, playing: false, phase: '', revealed: false, run: 0, know: 0, learn: 0, done: false };
+  go('listen', { setId });
+  lsPlay(); // still inside the tap, so iOS allows audio to start
+}
+function lsSay(text, lang) {
+  return new Promise(res => {
+    const t = setTimeout(res, 5000 + text.length * 300); // safety net: onend sometimes never fires
+    speak(text, null, lang || undefined, () => { clearTimeout(t); res(); });
+  });
+}
+const lsSleep = ms => new Promise(r => setTimeout(r, ms));
+async function lsRun() {
+  if (!ls) return;
+  const run = ++ls.run; // a newer run (skip / resume) silently retires this one
+  const alive = () => ls && ls.run === run && ls.playing && state.view === 'listen';
+  const phase = p => { if (!alive()) return false; ls.phase = p; if (p === 'def') ls.revealed = true; renderListen(); return true; };
+  while (alive()) {
+    if (ls.i >= ls.order.length) { lsHalt(); ls.done = true; render(); return; }
+    const c = ls.order[ls.i];
+    ls.revealed = false;
+    if (!phase('term')) return;
+    await lsSay(c.term, termLang()); if (!alive()) return;
+    await lsSleep(700); if (!alive()) return;
+    await lsSay(c.term, termLang());
+    if (!phase('think')) return;
+    await lsSleep(lsPause() * 1000);
+    if (!phase('def')) return;
+    await lsSay(c.def); if (!alive()) return; // auto-detect: 中文 → native voice, English defs stay English
+    if (c.example) {
+      await lsSleep(500);
+      if (!phase('example')) return;
+      await lsSay(c.example, termLang()); if (!alive()) return;
+    }
+    await lsSleep(1500); if (!alive()) return;
+    ls.i++;
+  }
+}
+function lsPlay() { if (!ls) return; ls.playing = true; lsWake(true); lsRun(); }
+function lsHalt() {
+  if (!ls || !ls.playing) return;
+  ls.playing = false; ls.run++; ls.phase = '';
+  stopSpeaking();
+  lsWake(false);
+}
+function lsToggle() {
+  if (ls.playing) { lsHalt(); renderListen(); } else lsPlay();
+}
+function lsGoto(n) {
+  ls.i = n; ls.revealed = false;
+  if (ls.i >= ls.order.length) { lsHalt(); ls.done = true; render(); return; }
+  if (ls.playing) { stopSpeaking(); lsRun(); } else renderListen();
+}
+function lsSkip(d) { lsGoto(Math.max(0, ls.i + d)); }
+function lsMark(know) {
+  const c = ls.order[ls.i];
+  if (know) { ls.know++; c.misses = 0; }
+  else {
+    ls.learn++; c.misses = (c.misses || 0) + 1;
+    if (ls.order.indexOf(c, ls.i + 1) < 0) ls.order.push(c); // hear it again later this session
+  }
+  saveSets();
+  if (navigator.vibrate) navigator.vibrate(25);
+  lsGoto(ls.i + 1);
+}
+function lsReveal() { if (ls.revealed) return; ls.revealed = true; renderListen(); }
+async function lsWake(on) {
+  try {
+    if (on && !lsLock && 'wakeLock' in navigator) {
+      const l = await navigator.wakeLock.request('screen');
+      if (!(ls && ls.playing)) { l.release(); return; } // stopped while we were waiting
+      lsLock = l;
+      l.addEventListener('release', () => { if (lsLock === l) lsLock = null; });
+    } else if (!on && lsLock) { const l = lsLock; lsLock = null; await l.release(); }
+  } catch (e) {}
+}
+// Coming back to the tab: the OS dropped the wake lock and cut the speech — pick up the current card again
+document.addEventListener('visibilitychange', () => {
+  if (document.visibilityState === 'visible' && ls && ls.playing && state.view === 'listen') { lsWake(true); lsRun(); }
+});
+function renderListen() {
+  const s = getSet(state.setId);
+  if (!s || !ls) return go('home');
+  const back = `go('set',{setId:'${s.id}'})`;
+  if (ls.done) {
+    app.innerHTML = `
+      <div class="study-top">
+        <div class="back" onclick="${back}" style="margin:0">✕ Exit</div>
+        <div></div><div style="width:60px"></div>
+      </div>
+      <div class="result-card">
+        <div style="font-size:46px; margin-bottom:8px;">🎧</div>
+        <div style="font-size:26px; font-weight:800; margin-bottom:10px;">Session complete!</div>
+        <p>
+          <span style="color:var(--green); font-weight:800;">✓ ${ls.know} known</span>
+          &nbsp;·&nbsp;
+          <span style="color:#e8890c; font-weight:800;">↻ ${ls.learn} still learning</span>
+        </p>
+        <div class="result-actions">
+          <button class="btn" onclick="startListen('${s.id}')">Listen again</button>
+          <button class="btn secondary" onclick="${back}">Back to set</button>
+        </div>
+      </div>`;
+    return;
+  }
+  const c = ls.order[ls.i];
+  const p = lsPause();
+  const ph = ls.playing ? ls.phase : 'paused';
+  const label = { term: '🎧 Listen', think: '🤔 What does it mean?', def: '💡 Meaning', example: '💬 Example', paused: '⏸ Paused' }[ph] || '';
+  app.innerHTML = `
+    <div class="study-top">
+      <div class="back" onclick="${back}" style="margin:0">✕ Exit</div>
+      <div class="progress-text">${ls.i + 1} / ${ls.order.length}</div>
+    </div>
+    <div class="progress-bar"><div class="fill" style="width:${(ls.i / ls.order.length) * 100}%"></div></div>
+    <div class="ls-card" onclick="lsReveal()">
+      <div class="ls-phase">${label}</div>
+      <div class="ls-term">${esc(c.term)}</div>
+      ${ph === 'think' ? `<div class="ls-timer"><div style="animation-duration:${p}s"></div></div>` : ''}
+      <div class="ls-answer ${ls.revealed ? '' : 'ls-hide'}">
+        <div class="ls-def">${esc(c.def)}</div>
+        ${c.example ? `<div class="ls-ex">${esc(c.example)}</div>` : ''}
+      </div>
+      ${ls.revealed ? '' : '<div class="ls-hint">Tap to show the answer</div>'}
+    </div>
+    <div class="ls-pauses">Think time
+      ${LS_PAUSES.map(v => `<button class="chip ${v === p ? 'active' : ''}" onclick="setLsPause(${v})">${v}s</button>`).join('')}
+    </div>
+    <div class="fc-dock">
+      <div class="ls-mark">
+        <button class="btn secondary" onclick="lsMark(false)">↻ Still learning</button>
+        <button class="btn secondary" onclick="lsMark(true)">✓ Know it</button>
+      </div>
+      <div class="fc-controls">
+        <button class="nav-btn" onclick="lsSkip(-1)" ${ls.i === 0 ? 'disabled' : ''}>⏮</button>
+        <button class="nav-btn ls-play" onclick="lsToggle()">${ls.playing ? '⏸' : '▶'}</button>
+        <button class="nav-btn" onclick="lsSkip(1)">⏭</button>
+      </div>
+      <div class="fc-tip" style="margin:10px 0 0;">Keep the screen on while listening</div>
+    </div>`;
+}
 
 /* ----- Quiz ----- */
 let qz = null;
