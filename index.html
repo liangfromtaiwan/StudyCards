@@ -811,11 +811,44 @@ function adoptCards(localCards, merged) {
     return c;
   });
 }
+// 3-way merge of my own sets. base = the cloud this device last saw (null = unknown:
+// then nothing local counts as "deleted elsewhere", so unsynced sets are never dropped)
+function mergeOwnSets(baseList, local, remote) {
+  const baseMap = new Map((baseList || []).map(s => [s.id, s]));
+  const localMap = new Map(local.map(s => [s.id, s]));
+  const remoteIds = new Set(remote.map(s => s.id));
+  const out = [];
+  for (const r of remote) {
+    const l = localMap.get(r.id), b = baseMap.get(r.id);
+    if (!l) { if (!b) out.push(r); continue; } // made on another device / deleted here
+    const ls = JSON.stringify(l);
+    out.push(ls === JSON.stringify(r) || (b && ls === JSON.stringify(b)) ? r : mergeSet(b, l, r));
+  }
+  for (const l of local) if (!remoteIds.has(l.id) && !baseMap.has(l.id)) out.push(l); // made here
+  return out;
+}
+// remember the last-seen cloud across reloads, so a reload can tell "made here, not uploaded yet"
+// from "deleted on another device"
+function setBaseOwn(list) {
+  cloudBase.own = snapCopy(list);
+  try { localStorage.setItem('studycards.cloudBase', JSON.stringify({ uid: user && user.uid, sets: cloudBase.own })); } catch (e) {}
+}
+const SYNC_TIMEOUT = 30000;
 function queueSync(dirty) {
   if (dirty) syncDirty = true;
   if (syncQueued) return syncChain;
   syncQueued = true;
-  syncChain = syncChain.then(() => { syncQueued = false; return syncToCloud(); });
+  // a Firestore transaction can hang forever after a network drop; without a timeout
+  // every later sync queues behind it and nothing is ever uploaded again
+  syncChain = syncChain.then(() => {
+    syncQueued = false;
+    let timer;
+    const timeout = new Promise(res => { timer = setTimeout(() => { syncDirty = true; res('timeout'); }, SYNC_TIMEOUT); });
+    return Promise.race([syncToCloud(), timeout]).then(r => {
+      clearTimeout(timer);
+      if (r === 'timeout') setTimeout(() => { if (user && db && navigator.onLine) queueSync(); }, 5000); // retry
+    });
+  });
   return syncChain;
 }
 async function syncToCloud() {
@@ -856,16 +889,8 @@ async function syncToCloud() {
       const remote = Array.isArray(data.sets) ? data.sets : [];
       const local = sets.filter(s => !s.shared);
       before = JSON.stringify(local);
-      const baseMap = new Map((cloudBase.own || []).map(s => [s.id, s]));
       const localMap = new Map(local.map(s => [s.id, s]));
-      const remoteIds = new Set(remote.map(s => s.id));
-      mergedOwn = [];
-      for (const r of remote) {
-        const l = localMap.get(r.id), b = baseMap.get(r.id);
-        if (!l) { if (!b) mergedOwn.push(r); continue; } // made on another device / deleted here
-        mergedOwn.push(b && JSON.stringify(l) === JSON.stringify(b) ? r : mergeSet(b, l, r));
-      }
-      for (const l of local) if (!remoteIds.has(l.id) && !baseMap.has(l.id)) mergedOwn.push(l); // made here
+      mergedOwn = mergeOwnSets(cloudBase.own, local, remote);
       if (!dirty && JSON.stringify(mergedOwn) === JSON.stringify(remote)) return; // refresh pull, nothing to push
       const ids = new Set(mergedOwn.map(s => s.id));
       const order = [...sets.filter(s => s.shared || ids.has(s.id)).map(s => s.id), ...mergedOwn.map(s => s.id).filter(id => !localMap.has(id))];
@@ -889,7 +914,7 @@ async function syncToCloud() {
     }
     for (const m of mm.values()) { next.push(snapCopy(m)); changed = true; }
     sets = next;
-    cloudBase.own = snapCopy(mergedOwn);
+    setBaseOwn(mergedOwn);
     try { localStorage.setItem(STORAGE_KEY, JSON.stringify(sets)); } catch (e) {}
     if (syncDirty) queueSync();
   } catch (e) {
@@ -1535,12 +1560,22 @@ async function loadCloudSets() {
       LEARN_LANG = data.learnLang;
       try { localStorage.setItem('studycards.learnLang', data.learnLang); } catch (e) {}
     }
-    let own;
+    let own, keptLocal = false;
     if (data && Array.isArray(data.sets)) {
-      own = data.sets;
-      cloudBase.own = snapCopy(data.sets);
+      // don't just take the cloud copy: this device may hold sets/words it never managed to
+      // upload (offline, or a sync that got stuck). Merge them in and push them up.
+      let owner = 'local', saved = null;
+      try {
+        owner = localStorage.getItem('studycards.owner') || 'local';
+        saved = JSON.parse(localStorage.getItem('studycards.cloudBase') || 'null');
+      } catch (e) {}
+      const mine = owner === user.uid ? sets.filter(s => !s.shared) : [];
+      const base = saved && saved.uid === user.uid && Array.isArray(saved.sets) ? saved.sets : null;
+      own = mine.length ? mergeOwnSets(base, mine, data.sets) : data.sets;
+      keptLocal = JSON.stringify(own) !== JSON.stringify(data.sets);
+      setBaseOwn(data.sets);
     } else {
-      cloudBase.own = [];
+      setBaseOwn([]);
       // first sign-in on this account: migrate local data ONLY if it was created
       // while signed out — never inherit another account's cached data
       let owner = 'local';
@@ -1573,6 +1608,7 @@ async function loadCloudSets() {
       localStorage.setItem('studycards.owner', user.uid);
     } catch (e) {}
     if (!(data && Array.isArray(data.sets))) saveSets();
+    else if (keptLocal) queueSync(true); // upload what only this device had
   } catch (e) {
     toast('Could not load your cloud data: ' + e.message);
   }
