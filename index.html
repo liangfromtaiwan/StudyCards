@@ -338,7 +338,10 @@
   .auth-links { display: flex; flex-direction: column; gap: 10px; margin-top: 18px; text-align: center; }
   .auth-links a { color: var(--primary); font-size: 14px; font-weight: 600; cursor: pointer; }
   .auth-links a:hover { text-decoration: underline; }
-  .sync-badge { font-size: 12px; color: var(--muted); font-weight: 600; }
+  .sync-badge { font-size: 12px; color: var(--muted); font-weight: 600; background: none; border: 0; padding: 4px 2px; font-family: inherit; cursor: pointer; white-space: nowrap; }
+  .sync-badge.syncing { color: var(--primary); }
+  .sync-badge.offline { color: #b7791f; }
+  .sync-badge.error { color: var(--red); }
   .lang-select {
     width: 100%; margin-top: 4px;
     border: 1.5px solid var(--border); border-radius: 12px;
@@ -834,6 +837,37 @@ function setBaseOwn(list) {
   try { localStorage.setItem('studycards.cloudBase', JSON.stringify({ uid: user && user.uid, sets: cloudBase.own })); } catch (e) {}
 }
 const SYNC_TIMEOUT = 30000;
+/* ----- Sync status badge: shows the REAL state (it used to always say "Synced",
+   even while a stuck sync kept everything on this device for two days) ----- */
+let syncStatus = 'ok', syncLastOk = 0, syncErr = '', syncShowTimer = null;
+const SYNC_LABELS = { ok: '☁️ Synced', syncing: '⏳ Syncing…', offline: '📴 Offline', error: '⚠️ Not synced' };
+function syncBadge() {
+  return `<button class="sync-badge ${syncStatus}" onclick="event.stopPropagation(); syncBadgeTap()" title="${esc(user ? user.email : '')}">${SYNC_LABELS[syncStatus]}</button>`;
+}
+function setSyncStatus(st, err = '') {
+  clearTimeout(syncShowTimer);
+  if (st === 'ok') syncLastOk = Date.now();
+  syncErr = err;
+  // quick background syncs finish in well under a second — only show "Syncing…" when it drags on
+  if (st === 'syncing') { syncShowTimer = setTimeout(() => paintSyncStatus('syncing'), 800); return; }
+  paintSyncStatus(st);
+}
+function paintSyncStatus(st) {
+  syncStatus = st;
+  document.querySelectorAll('.sync-badge').forEach(b => { b.className = 'sync-badge ' + st; b.textContent = SYNC_LABELS[st]; });
+}
+function syncAgo(t) {
+  if (!t) return 'not yet this session';
+  const m = Math.round((Date.now() - t) / 60000);
+  return m < 1 ? 'just now' : m < 60 ? m + ' min ago' : new Date(t).toLocaleString();
+}
+function syncBadgeTap() {
+  if (syncStatus === 'ok') { toast('All changes saved to the cloud · ' + syncAgo(syncLastOk)); queueSync(); return; }
+  if (syncStatus === 'syncing') { toast('Uploading your changes…'); return; }
+  if (syncStatus === 'offline') { toast('Offline — your changes are saved on this device and will upload when you reconnect'); return; }
+  toast('Not synced' + (syncErr ? ': ' + syncErr : '') + ' — retrying now'); queueSync(true);
+}
+window.addEventListener('offline', () => { if (user) setSyncStatus('offline'); });
 function queueSync(dirty) {
   if (dirty) syncDirty = true;
   if (syncQueued) return syncChain;
@@ -842,10 +876,12 @@ function queueSync(dirty) {
   // every later sync queues behind it and nothing is ever uploaded again
   syncChain = syncChain.then(() => {
     syncQueued = false;
+    if (user && db) setSyncStatus(navigator.onLine ? 'syncing' : 'offline');
     let timer;
     const timeout = new Promise(res => { timer = setTimeout(() => { syncDirty = true; res('timeout'); }, SYNC_TIMEOUT); });
     return Promise.race([syncToCloud(), timeout]).then(r => {
       clearTimeout(timer);
+      if (r === 'timeout') setSyncStatus(navigator.onLine ? 'error' : 'offline', 'the cloud did not answer in 30 s');
       if (r === 'timeout') setTimeout(() => { if (user && db && navigator.onLine) queueSync(); }, 5000); // retry
     });
   });
@@ -919,6 +955,7 @@ async function syncToCloud() {
     if (syncDirty) queueSync();
   } catch (e) {
     syncDirty = syncDirty || dirty; // keep it pending — retried on the next save / when back online
+    setSyncStatus(navigator.onLine ? 'error' : 'offline', e.message);
     if (navigator.onLine) toast('Cloud sync failed: ' + e.message);
     return;
   }
@@ -936,6 +973,7 @@ async function syncToCloud() {
         cardsUpdatedAt: Date.now()
       }, { merge: true }).catch(() => {});
   }
+  if (!syncDirty) setSyncStatus('ok'); // otherwise another round is already queued
   if (changed && SYNC_SAFE_VIEWS.includes(state.view)) render();
 }
 // views that can re-render under the user without losing their place
@@ -1409,7 +1447,7 @@ function renderNav() {
   nav.innerHTML = `
     <div class="nav-left">
       <div class="logo" onclick="go('home')">Study<span>Cards</span></div>
-      ${FIREBASE_ENABLED && user ? `<span class="sync-badge" title="${esc(user.email)}">☁️ Synced</span>` : ''}
+      ${FIREBASE_ENABLED && user ? `${syncBadge()}` : ''}
     </div>
     <div class="nav-tabs">
       <button class="nav-item ${active === 'sets' ? 'active' : ''}" onclick="go('home')"><span class="nicon">📚</span>Sets</button>
@@ -2153,7 +2191,7 @@ function showJoinConfirm(type, code, data) {
 /* ----- Home ----- */
 function renderHome() {
   const acct = !FIREBASE_ENABLED ? '' : user
-    ? `<span class="sync-badge" title="${esc(user.email)}">☁️ Synced</span>`
+    ? `${syncBadge()}`
     : `<button class="btn ghost small" onclick="go('login')">Sign in</button>`;
   let html = `
     <header>
