@@ -8,6 +8,8 @@
 <meta name="color-scheme" content="light">
 <meta name="apple-mobile-web-app-title" content="StudyCards">
 <meta name="theme-color" content="#f6f7fb">
+<!-- Listen mode plays Google Translate TTS, which rejects requests that carry a Referer -->
+<meta name="referrer" content="no-referrer">
 <link rel="manifest" href="manifest.json">
 <link rel="icon" type="image/png" sizes="192x192" href="icon-192.png">
 <link rel="apple-touch-icon" href="apple-touch-icon.png">
@@ -2983,8 +2985,10 @@ function shuffleFc() { fc.order = shuffle(fc.order); fc.i = 0; fc.flipped = fals
 
 /* ----- Listen: hands-free, podcast-style review -----
    Per card: term ×2 → silent "think" gap (active recall) → meaning → example.
-   MVP: uses the same speak() as the 🔊 buttons, so the screen must stay on
-   (a wake lock keeps it awake; browsers stop speechSynthesis when locked). */
+   Plays real audio files through ONE <audio> element (pauses are silent WAV clips, not
+   timers), so it keeps going with the screen locked or in another app — iOS keeps a
+   page alive only while its audio element is playing. Lock-screen controls via Media Session.
+   If the online voice fails, falls back to device speech (screen must stay on). */
 let ls = null, lsLock = null;
 const LS_PAUSE_KEY = 'studycards.listen.pause', LS_PAUSES = [2, 3, 5];
 function listenModeBtn(setId) {
@@ -3012,6 +3016,124 @@ function lsSay(text, lang) {
   });
 }
 const lsSleep = ms => new Promise(r => setTimeout(r, ms));
+const lsAudio = new Audio();
+lsAudio.preload = 'auto';
+let lsQ = [], lsQi = 0, lsTry = 0, lsLoadSeq = 0, lsFails = 0;
+// language code for Google TTS: explicit learn language, else guess from the script (like speak())
+function lsTl(text, lang) {
+  if (lang) return lang;
+  if (/[぀-ヿ]/.test(text)) return 'ja';
+  if (/[가-힯]/.test(text)) return 'ko';
+  if (/[㐀-䶿一-鿿豈-﫿]/.test(text)) return /^(zh|ja)/.test(APP_LANG) ? APP_LANG : 'zh-TW';
+  return 'en';
+}
+// the endpoint caps text at ~200 chars: split at sentence ends, then commas, then spaces
+function lsChunks(text, max = 180) {
+  const out = [];
+  let rest = String(text).trim();
+  while (rest.length > max) {
+    const head = rest.slice(0, max);
+    let cut = Math.max(...['. ', '! ', '? ', '。', '！', '？'].map(p => head.lastIndexOf(p)));
+    if (cut < max / 3) cut = Math.max(...[', ', '，', '、', '; '].map(p => head.lastIndexOf(p)));
+    if (cut < max / 3) cut = head.lastIndexOf(' ');
+    if (cut < max / 3) cut = max - 1;
+    out.push(rest.slice(0, cut + 1).trim());
+    rest = rest.slice(cut + 1).trim();
+  }
+  if (rest) out.push(rest);
+  return out;
+}
+const lsTts = (text, tl) => 'https://translate.google.com/translate_tts?ie=UTF-8&client=tw-ob&tl=' + encodeURIComponent(tl) + '&q=' + encodeURIComponent(text);
+const lsSilences = {};
+function lsSilence(sec) { // 8 kHz, 8-bit mono silent WAV (~8 KB/s), cached as a blob URL
+  if (lsSilences[sec]) return lsSilences[sec];
+  const n = Math.round(8000 * sec), b = new DataView(new ArrayBuffer(44 + n));
+  const str = (o, t) => [...t].forEach((ch, i) => b.setUint8(o + i, ch.charCodeAt(0)));
+  str(0, 'RIFF'); b.setUint32(4, 36 + n, true); str(8, 'WAVEfmt ');
+  b.setUint32(16, 16, true); b.setUint16(20, 1, true); b.setUint16(22, 1, true);
+  b.setUint32(24, 8000, true); b.setUint32(28, 8000, true); b.setUint16(32, 1, true); b.setUint16(34, 8, true);
+  str(36, 'data'); b.setUint32(40, n, true);
+  for (let i = 0; i < n; i++) b.setUint8(44 + i, 128);
+  return (lsSilences[sec] = URL.createObjectURL(new Blob([b], { type: 'audio/wav' })));
+}
+// one card = term ×2 → think gap → meaning → example, as a list of audio clips
+function lsSegments(c) {
+  const segs = [];
+  const say = (text, lang, phase) => lsChunks(text).forEach((t, i) => {
+    const tl = lsTl(t, lang), src = [];
+    const w = t.toLowerCase();
+    if (tl === 'en' && /^[a-z]+(?:[-'][a-z]+)?$/.test(w)) { // single English word: real human recording first
+      const base = 'https://ssl.gstatic.com/dictionary/static/sounds/oxford/' + encodeURIComponent(w);
+      src.push(base + '--_us_1.mp3', base + '--_gb_1.mp3');
+    }
+    src.push(lsTts(t, tl));
+    segs.push({ phase: i ? '' : phase, src });
+  });
+  const gap = (sec, phase = '') => segs.push({ phase, src: [lsSilence(sec)], silent: true });
+  const tLang = LEARN_LANG || 'en';
+  say(c.term, tLang, 'term'); gap(0.7); say(c.term, tLang);
+  gap(lsPause(), 'think');
+  say(c.def, '', 'def');
+  if (c.example) { gap(0.5); say(c.example, tLang, 'example'); }
+  gap(1.5);
+  return segs;
+}
+function lsMeta() {
+  if (!('mediaSession' in navigator) || !ls) return;
+  const c = ls.order[ls.i], s = getSet(ls.setId);
+  try {
+    navigator.mediaSession.metadata = new MediaMetadata({
+      title: c ? c.term : 'Listen', artist: s ? s.title : 'StudyCards', album: 'StudyCards · Listen',
+      artwork: [{ src: 'icon-512.png', sizes: '512x512', type: 'image/png' }]
+    });
+    navigator.mediaSession.playbackState = ls.playing ? 'playing' : 'paused';
+  } catch (e) {}
+}
+if ('mediaSession' in navigator) {
+  const h = (a, f) => { try { navigator.mediaSession.setActionHandler(a, f); } catch (e) {} };
+  const inLs = () => ls && !ls.done && state.view === 'listen';
+  h('play', () => { if (inLs() && !ls.playing) lsPlay(); });
+  h('pause', () => { if (inLs() && ls.playing) { lsHalt(); renderListen(); } });
+  h('nexttrack', () => { if (inLs()) lsSkip(1); });
+  h('previoustrack', () => { if (inLs()) lsSkip(-1); });
+}
+function lsStartCard() {
+  if (!ls || !ls.playing) return;
+  if (ls.i >= ls.order.length) { lsHalt(); ls.done = true; render(); return; }
+  ls.revealed = false;
+  lsQ = lsSegments(ls.order[ls.i]); lsQi = 0;
+  lsMeta();
+  lsNext();
+}
+function lsNext() {
+  if (!ls || !ls.playing) return;
+  if (lsQi >= lsQ.length) { ls.i++; lsStartCard(); return; }
+  const seg = lsQ[lsQi];
+  if (seg.phase) { ls.phase = seg.phase; if (seg.phase === 'def') ls.revealed = true; renderListen(); }
+  lsTry = 0;
+  lsLoad(seg);
+}
+function lsLoad(seg) {
+  const my = ++lsLoadSeq;
+  let settled = false;
+  const fail = e => { if (settled || my !== lsLoadSeq) return; settled = true; lsClipFailed(seg, e); };
+  lsAudio.onerror = () => fail();
+  lsAudio.onended = () => { if (settled || my !== lsLoadSeq) return; settled = true; if (!seg.silent) lsFails = 0; lsQi++; lsNext(); }; // silence always plays: only real speech proves the voice works
+  lsAudio.src = seg.src[lsTry];
+  lsAudio.play().catch(fail);
+}
+function lsClipFailed(seg, e) {
+  if (!ls || !ls.playing) return;
+  if (e && e.name === 'NotAllowedError') { lsHalt(); renderListen(); return; } // iOS wants a tap first
+  if (++lsTry < seg.src.length) { lsLoad(seg); return; } // next candidate (US → UK → TTS)
+  // repeated failures in the foreground: online voice is down — fall back to device speech
+  if (++lsFails >= 3 && !document.hidden) {
+    ls.speech = true; lsFails = 0;
+    toast('Online voice unavailable — using device voice (keep the screen on)');
+    lsWake(true); lsRun(); return;
+  }
+  lsQi++; lsNext(); // skip this clip
+}
 async function lsRun() {
   if (!ls) return;
   const run = ++ls.run; // a newer run (skip / resume) silently retires this one
@@ -3038,12 +3160,20 @@ async function lsRun() {
     ls.i++;
   }
 }
-function lsPlay() { if (!ls) return; ls.playing = true; lsWake(true); lsRun(); }
+function lsPlay() {
+  if (!ls) return;
+  ls.playing = true;
+  if (ls.speech) { lsWake(true); lsRun(); }
+  else lsStartCard(); // restarts the current card; still inside the tap, so iOS allows play()
+  lsMeta();
+}
 function lsHalt() {
   if (!ls || !ls.playing) return;
   ls.playing = false; ls.run++; ls.phase = '';
+  lsLoadSeq++; lsAudio.pause();
   stopSpeaking();
   lsWake(false);
+  lsMeta();
 }
 function lsToggle() {
   if (ls.playing) { lsHalt(); renderListen(); } else lsPlay();
@@ -3051,7 +3181,7 @@ function lsToggle() {
 function lsGoto(n) {
   ls.i = n; ls.revealed = false;
   if (ls.i >= ls.order.length) { lsHalt(); ls.done = true; render(); return; }
-  if (ls.playing) { stopSpeaking(); lsRun(); } else renderListen();
+  if (ls.playing) { stopSpeaking(); if (ls.speech) lsRun(); else lsStartCard(); } else { renderListen(); lsMeta(); }
 }
 function lsSkip(d) { lsGoto(Math.max(0, ls.i + d)); }
 function lsMark(know) {
@@ -3078,7 +3208,9 @@ async function lsWake(on) {
 }
 // Coming back to the tab: the OS dropped the wake lock and cut the speech — pick up the current card again
 document.addEventListener('visibilitychange', () => {
-  if (document.visibilityState === 'visible' && ls && ls.playing && state.view === 'listen') { lsWake(true); lsRun(); }
+  if (document.visibilityState !== 'visible' || !ls || state.view !== 'listen') return;
+  if (ls.playing && ls.speech) { lsWake(true); lsRun(); }
+  else renderListen(); // audio kept playing in the background — just catch the screen up
 });
 function renderListen() {
   const s = getSet(state.setId);
@@ -3138,7 +3270,7 @@ function renderListen() {
         <button class="nav-btn ls-play" onclick="lsToggle()">${ls.playing ? '⏸' : '▶'}</button>
         <button class="nav-btn" onclick="lsSkip(1)">⏭</button>
       </div>
-      <div class="fc-tip" style="margin:10px 0 0;">Keep the screen on while listening</div>
+      <div class="fc-tip" style="margin:10px 0 0;">${ls.speech ? 'Keep the screen on while listening' : 'Keeps playing with the screen locked'}</div>
     </div>`;
 }
 
