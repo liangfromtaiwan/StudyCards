@@ -1454,7 +1454,7 @@ function renderNav() {
     <div class="nav-tabs">
       <button class="nav-item ${active === 'sets' ? 'active' : ''}" onclick="go('home')"><span class="nicon">📚</span>Sets</button>
       <button class="nav-item ${active === 'challenges' ? 'active' : ''}" onclick="go('challenges')"><span class="nicon">🏆</span>Challenges</button>
-      <button class="nav-item ${active === 'search' ? 'active' : ''}" onclick="go('search')"><span class="nicon">🔍</span>Search</button>
+      <button class="nav-item ${active === 'search' ? 'active' : ''}" onclick="go('search', { focusSearch: true })"><span class="nicon">🔍</span>Search</button>
       <button class="nav-item ${active === 'account' ? 'active' : ''}" onclick="go('account')"><span class="nicon">👤</span>Account</button>
     </div>
     <div class="nav-cta">
@@ -1899,6 +1899,9 @@ function hl(text, q) {
   return t.replace(re, m => `<mark>${m}</mark>`);
 }
 function renderSearch() {
+  // focus the box when arriving from the nav (one-shot), or keep it if a background re-render hits mid-typing
+  const wasTyping = document.activeElement && document.activeElement.id === 'global-search';
+  const fromNav = state.focusSearch; delete state.focusSearch;
   app.innerHTML = `
     <header><div class="logo" onclick="go('home')">Study<span>Cards</span></div></header>
     <div class="section-title">Search all sets</div>
@@ -1913,7 +1916,9 @@ function renderSearch() {
     <div id="global-results"></div>`;
   renderGlobalResults();
   const inp = document.getElementById('global-search');
-  if (inp && !globalQuery) inp.focus();
+  if (!inp) return;
+  if (fromNav) { inp.focus(); inp.select(); }        // old query selected: just type to replace it
+  else if (wasTyping || !globalQuery) { inp.focus(); const n = inp.value.length; inp.setSelectionRange(n, n); }
 }
 function renderGlobalResults() {
   const el = document.getElementById('global-results');
